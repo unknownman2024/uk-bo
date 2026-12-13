@@ -1,4 +1,4 @@
-name: UK Advance (Custom Date)
+name: Custom Advance (UK)
 
 on:
   workflow_dispatch:
@@ -7,18 +7,28 @@ on:
         description: 'Target date (YYYY-MM-DD)'
         required: true
         type: string
-
-concurrency:
-  group: uk-advance-custom-${{ inputs.target_date }}
-  cancel-in-progress: false
+      movie_match:
+        description: 'Optional title/slug filter (case-insensitive substring, e.g. king). Empty = all movies.'
+        required: false
+        default: ''
+        type: string
 
 permissions:
-  contents: read
+  contents: read   # public repo is never written to
+
+concurrency:
+  group: uk-custom-${{ inputs.target_date }}-${{ inputs.movie_match }}
+  cancel-in-progress: false
 
 jobs:
-  scrape:
+  # ───────────────────────── 1. DISCOVER ─────────────────────────
+  discover:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 30
+    outputs:
+      target_date:   ${{ steps.disc.outputs.target_date }}
+      shard_indices: ${{ steps.disc.outputs.shard_indices }}
+      shard_count:   ${{ steps.disc.outputs.shard_count }}
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 1 }
@@ -31,18 +41,6 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install requests beautifulsoup4 curl_cffi cryptography
-
-      - name: Validate target date
-        run: |
-          python -c "
-          import sys
-          from datetime import datetime
-          try:
-              datetime.strptime('${{ inputs.target_date }}', '%Y-%m-%d')
-          except ValueError as e:
-              print(f'✗ Invalid target_date: {e}'); sys.exit(1)
-          print('✓ Date OK: ${{ inputs.target_date }}')
-          "
 
       - name: Decrypt main.py → /tmp/uk_scraper.py
         env:
@@ -57,18 +55,15 @@ jobs:
 
           MAGIC, SALT_LEN, NONCE_LEN, ITER = b"PYENC1", 16, 12, 600_000
           src, dst = Path("main.py"), Path("/tmp/uk_scraper.py")
-          if not src.exists():
-              sys.exit("✗ main.py not found")
+          if not src.exists(): sys.exit("✗ main.py not found")
           data = src.read_bytes()
-          if not data.startswith(MAGIC):
-              sys.exit("✗ main.py missing PYENC1 magic")
+          if not data.startswith(MAGIC): sys.exit("✗ main.py missing PYENC1 magic")
 
           body = data[len(MAGIC):]
           salt, nonce, ct = body[:SALT_LEN], body[SALT_LEN:SALT_LEN+NONCE_LEN], body[SALT_LEN+NONCE_LEN:]
 
           pw = os.environ.get("CODE_ENCRYPTION_PASSWORD", "")
-          if len(pw) < 1:
-              sys.exit("✗ CODE_ENCRYPTION_PASSWORD is empty")
+          if len(pw) < 1: sys.exit("✗ CODE_ENCRYPTION_PASSWORD empty")
 
           key = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32,
                            salt=salt, iterations=ITER).derive(pw.encode())
@@ -91,27 +86,263 @@ jobs:
           done
           echo "✗ FlareSolverr failed"; docker logs flaresolverr || true; exit 1
 
-      - name: Run advance scrape for custom date (retry on push failure)
+      - name: Validate + discover movies (custom date + optional slug filter)
+        id: disc
+        env:
+          TARGET_DATE:      ${{ inputs.target_date }}
+          MOVIE_MATCH:      ${{ inputs.movie_match }}
+          FLARESOLVERR_URL: http://localhost:8191/v1
+        run: |
+          set -euo pipefail
+
+          if ! [[ "$TARGET_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            echo "✗ Invalid target_date format (expected YYYY-MM-DD): $TARGET_DATE"
+            exit 1
+          fi
+          python3 -c "from datetime import date; date.fromisoformat('$TARGET_DATE')" \
+            || { echo "✗ Invalid calendar date: $TARGET_DATE"; exit 1; }
+
+          echo "Target date: $TARGET_DATE"
+          echo "Match filter: '${MOVIE_MATCH:-<none>}'"
+
+          ARGS=(--mode discover --output /tmp/movies.json)
+          if [ -n "${MOVIE_MATCH:-}" ]; then
+            ARGS+=(--match "$MOVIE_MATCH")
+          fi
+
+          python /tmp/uk_scraper.py "${ARGS[@]}"
+
+          jq -e '.movies | type == "array"' /tmp/movies.json >/dev/null
+          ACTUAL_DATE=$(jq -er '.target_date' /tmp/movies.json)
+          if [ "$ACTUAL_DATE" != "$TARGET_DATE" ]; then
+            echo "✗ Date mismatch: expected $TARGET_DATE, got $ACTUAL_DATE"; exit 1
+          fi
+
+          COUNT=$(jq -er '.movies | length' /tmp/movies.json)
+          echo "target_date=$ACTUAL_DATE"    >> "$GITHUB_OUTPUT"
+          echo "shard_count=$COUNT"          >> "$GITHUB_OUTPUT"
+          python3 -c "import json; print('shard_indices=' + json.dumps(list(range($COUNT))))" >> "$GITHUB_OUTPUT"
+
+          echo "▸ Discovered $COUNT movie(s):"
+          jq -r '.movies[] | "  - \(.title) (\(.slug))"' /tmp/movies.json
+
+          if [ "$COUNT" -eq 0 ]; then
+            echo "⚠ No movies matched — no shards will run, nothing to push"
+          fi
+
+      - name: Upload movies.json
+        if: steps.disc.outputs.shard_count != '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: movies-json
+          path: /tmp/movies.json
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Wipe decrypted source
+        if: always()
+        run: rm -f /tmp/uk_scraper.py
+
+  # ───────────────────────── 2. SHARD MATRIX (PARALLEL) ─────────────────────────
+  shard:
+    needs: discover
+    if: needs.discover.outputs.shard_count != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.discover.outputs.shard_indices) }}
+    env:
+      TARGET_DATE: ${{ needs.discover.outputs.target_date }}
+      SHARD_COUNT: ${{ needs.discover.outputs.shard_count }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests beautifulsoup4 curl_cffi cryptography
+
+      - name: Decrypt main.py → /tmp/uk_scraper.py
+        env:
+          CODE_ENCRYPTION_PASSWORD: ${{ secrets.CODE_ENCRYPTION_PASSWORD }}
+        run: |
+          python - <<'PY'
+          import os, sys
+          from pathlib import Path
+          from cryptography.hazmat.primitives import hashes
+          from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+          MAGIC, SALT_LEN, NONCE_LEN, ITER = b"PYENC1", 16, 12, 600_000
+          src, dst = Path("main.py"), Path("/tmp/uk_scraper.py")
+          if not src.exists(): sys.exit("✗ main.py not found")
+          data = src.read_bytes()
+          if not data.startswith(MAGIC): sys.exit("✗ main.py missing PYENC1 magic")
+
+          body = data[len(MAGIC):]
+          salt, nonce, ct = body[:SALT_LEN], body[SALT_LEN:SALT_LEN+NONCE_LEN], body[SALT_LEN+NONCE_LEN:]
+
+          pw = os.environ.get("CODE_ENCRYPTION_PASSWORD", "")
+          if len(pw) < 1: sys.exit("✗ CODE_ENCRYPTION_PASSWORD empty")
+
+          key = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32,
+                           salt=salt, iterations=ITER).derive(pw.encode())
+          try:
+              dst.write_bytes(AESGCM(key).decrypt(nonce, ct, None))
+          except Exception as exc:
+              sys.exit(f"✗ Decrypt failed: {exc}")
+          print(f"✓ Decrypted to {dst} ({dst.stat().st_size} bytes)")
+          PY
+
+      - name: Download movies.json
+        uses: actions/download-artifact@v4
+        with:
+          name: movies-json
+          path: /tmp/
+
+      - name: Start FlareSolverr
+        run: |
+          docker run -d --name flaresolverr -p 8191:8191 \
+            -e LOG_LEVEL=info \
+            ghcr.io/flaresolverr/flaresolverr:latest
+          for i in $(seq 1 60); do
+            curl -sf http://localhost:8191/ >/dev/null 2>&1 && \
+              { echo "✓ FlareSolverr ready"; exit 0; }
+            sleep 1
+          done
+          echo "✗ FlareSolverr failed"; docker logs flaresolverr || true; exit 1
+
+      - name: Run shard ${{ matrix.shard }}/${{ needs.discover.outputs.shard_count }}
         env:
           FLARESOLVERR_URL: http://localhost:8191/v1
-          TARGET_DATE:      ${{ inputs.target_date }}
-          GH_TOKEN:         ${{ secrets.UK_REPO_PAT }}
-          GH_REPO:          unknownman2024/uk
-          GH_BRANCH:        main
+        run: |
+          mkdir -p /tmp/shards
+          python /tmp/uk_scraper.py \
+            --mode shard \
+            --shard "${{ matrix.shard }}" \
+            --total-shards "$SHARD_COUNT" \
+            --movies-file /tmp/movies.json \
+            --shard-output "/tmp/shards/custom-shard-${TARGET_DATE}-${{ matrix.shard }}.json"
+
+      - name: Upload shard artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.shard }}
+          path: /tmp/shards/custom-shard-${{ env.TARGET_DATE }}-${{ matrix.shard }}.json
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Wipe decrypted source + inputs
+        if: always()
+        run: rm -rf /tmp/uk_scraper.py /tmp/movies.json /tmp/shards
+
+  # ───────────────────────── 3. COMBINE + PUSH ─────────────────────────
+  combine:
+    needs: [discover, shard]
+    if: >-
+      always() &&
+      needs.discover.result == 'success' &&
+      needs.discover.outputs.shard_count != '0' &&
+      (needs.shard.result == 'success' || needs.shard.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TARGET_DATE: ${{ needs.discover.outputs.target_date }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests beautifulsoup4 curl_cffi cryptography
+
+      - name: Decrypt main.py → /tmp/uk_scraper.py
+        env:
+          CODE_ENCRYPTION_PASSWORD: ${{ secrets.CODE_ENCRYPTION_PASSWORD }}
+        run: |
+          python - <<'PY'
+          import os, sys
+          from pathlib import Path
+          from cryptography.hazmat.primitives import hashes
+          from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+          MAGIC, SALT_LEN, NONCE_LEN, ITER = b"PYENC1", 16, 12, 600_000
+          src, dst = Path("main.py"), Path("/tmp/uk_scraper.py")
+          if not src.exists(): sys.exit("✗ main.py not found")
+          data = src.read_bytes()
+          if not data.startswith(MAGIC): sys.exit("✗ main.py missing PYENC1 magic")
+
+          body = data[len(MAGIC):]
+          salt, nonce, ct = body[:SALT_LEN], body[SALT_LEN:SALT_LEN+NONCE_LEN], body[SALT_LEN+NONCE_LEN:]
+
+          pw = os.environ.get("CODE_ENCRYPTION_PASSWORD", "")
+          if len(pw) < 1: sys.exit("✗ CODE_ENCRYPTION_PASSWORD empty")
+
+          key = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32,
+                           salt=salt, iterations=ITER).derive(pw.encode())
+          try:
+              dst.write_bytes(AESGCM(key).decrypt(nonce, ct, None))
+          except Exception as exc:
+              sys.exit(f"✗ Decrypt failed: {exc}")
+          print(f"✓ Decrypted to {dst} ({dst.stat().st_size} bytes)")
+          PY
+
+      - name: Download shard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: shard-*
+          merge-multiple: true
+          path: /tmp/shards/
+
+      - name: List shards
+        run: |
+          echo "▸ Shard files:"
+          ls -lh /tmp/shards/ || true
+          count=$(ls -1 /tmp/shards/custom-shard-*.json 2>/dev/null | wc -l)
+          if [ "$count" -eq 0 ]; then
+            echo "✗ No shard files found"; exit 1
+          fi
+          echo "✓ $count shard file(s)"
+
+      - name: Combine + merge + push to private repo (retry)
+        env:
+          GH_TOKEN:  ${{ secrets.UK_REPO_PAT }}
+          GH_REPO:   unknownman2024/uk
+          GH_BRANCH: main
         run: |
           set +e
           MAX_ATTEMPTS=3
           for attempt in $(seq 1 $MAX_ATTEMPTS); do
-            echo "══════════ Attempt $attempt / $MAX_ATTEMPTS — advance ($TARGET_DATE) ══════════"
-            python /tmp/uk_scraper.py --mode full --mode-label advance
+            echo "══════════ Attempt $attempt / $MAX_ATTEMPTS — custom advance ($TARGET_DATE) ══════════"
+            # NO --output ⇒ GH sync ON (pull prior advance + push result).
+            # NO --output-filter-match ⇒ prior-but-unmatched movies preserved in the file.
+            # NO --merge-from ⇒ automatic advance-mode prior merge.
+            python /tmp/uk_scraper.py \
+              --mode combine \
+              --shards-glob '/tmp/shards/custom-shard-*.json' \
+              --mode-label advance
             rc=$?
             case $rc in
               0) echo "✓ Success on attempt $attempt"; exit 0 ;;
-              1) echo "✗ No data discovered (rc=1) — not retrying"; exit 1 ;;
+              1) echo "✗ No data (rc=1) — not retrying"; exit 1 ;;
               3) echo "✗ Auth/repo check failed (rc=3) — not retrying"; exit 3 ;;
               2)
                 if [ $attempt -lt $MAX_ATTEMPTS ]; then
-                  wait=$((attempt * 30)); echo "⚠ Push failed (rc=2) — retry in ${wait}s"
+                  wait=$((attempt * 30))
+                  echo "⚠ Push failed (rc=2) — retry in ${wait}s"
                   sleep $wait
                 else
                   echo "✗ Push failed after $MAX_ATTEMPTS attempts"; exit 2
@@ -121,10 +352,6 @@ jobs:
           done
           exit 2
 
-      - name: Wipe decrypted source
+      - name: Wipe decrypted source + shards
         if: always()
-        run: rm -f /tmp/uk_scraper.py
-
-      - name: FlareSolverr logs on failure
-        if: failure()
-        run: docker logs flaresolverr || true
+        run: rm -rf /tmp/uk_scraper.py /tmp/shards
