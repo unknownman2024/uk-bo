@@ -258,6 +258,24 @@ jobs:
           python -m pip install --upgrade pip
           pip install requests beautifulsoup4 curl_cffi cryptography urllib3 PySocks patchright
 
+      - name: Start FlareSolverr for ODEON UK Turnstile JWT
+        run: |
+          if docker run -d --name flaresolverr -p 8191:8191 \
+            -e LOG_LEVEL=info \
+            ghcr.io/flaresolverr/flaresolverr:latest; then
+            for i in $(seq 1 60); do
+              if curl -sf http://localhost:8191/ >/dev/null 2>&1 || curl -sf http://localhost:8191/health >/dev/null 2>&1; then
+                echo "✓ FlareSolverr ready for ODEON UK"
+                exit 0
+              fi
+              sleep 1
+            done
+            echo "⚠ FlareSolverr did not become ready in time (will fall back to Patchright)"
+            docker logs flaresolverr || true
+          else
+            echo "⚠ FlareSolverr container failed to start (will fall back to Patchright)"
+          fi
+
       - name: Install Chromium + Xvfb for ODEON UK Turnstile JWT
         run: |
           sudo apt-get update && sudo apt-get install -y xvfb
@@ -317,6 +335,8 @@ jobs:
           GH_TOKEN:  ${{ secrets.UK_REPO_PAT }}
           GH_REPO:   unknownman2024/uk
           GH_BRANCH: main
+          FLARESOLVERR_URL: http://localhost:8191/v1
+          ODEON_UK_OCAPI_TOKEN: ${{ secrets.ODEON_UK_OCAPI_TOKEN }}
         run: |
           set +e
           ARGS=(
