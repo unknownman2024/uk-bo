@@ -321,7 +321,7 @@ jobs:
           fi
           echo "✓ $count shard file(s)"
 
-      - name: Combine + ODEON UK + push to private repo (retry)
+      - name: Combine (7 UK chains + jwttoken.json sync) + push to private repo (retry)
         env:
           GH_TOKEN:  ${{ secrets.UK_REPO_PAT }}
           GH_REPO:   unknownman2024/uk
