@@ -1,4 +1,4 @@
-name: Box Office (UK today)
+name: Box Office (UK today · Encrypted Push)
 
 on:
   workflow_dispatch:
@@ -39,7 +39,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install requests beautifulsoup4 curl_cffi cryptography
+          pip install requests beautifulsoup4 curl_cffi cryptography urllib3 PySocks
 
       - name: Decrypt main.py → /tmp/uk_scraper.py
         env:
@@ -148,7 +148,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install requests beautifulsoup4 curl_cffi cryptography
+          pip install requests beautifulsoup4 curl_cffi cryptography urllib3 PySocks
 
       - name: Decrypt main.py → /tmp/uk_scraper.py
         env:
@@ -224,7 +224,7 @@ jobs:
         if: always()
         run: rm -rf /tmp/uk_scraper.py /tmp/movies.json /tmp/shards
 
-  # ───────────────────────── 3. COMBINE + PUSH ─────────────────────────
+  # ───────────────────────── 3. COMBINE + ODEON UK + PUSH ─────────────────────────
   combine:
     needs: [discover, shard]
     if: >-
@@ -233,7 +233,7 @@ jobs:
       needs.discover.outputs.shard_count != '0' &&
       (needs.shard.result == 'success' || needs.shard.result == 'skipped')
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     env:
       TARGET_DATE: ${{ needs.discover.outputs.target_date }}
     steps:
@@ -247,7 +247,12 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install requests beautifulsoup4 curl_cffi cryptography
+          pip install requests beautifulsoup4 curl_cffi cryptography urllib3 PySocks patchright
+
+      - name: Install Chromium + Xvfb for ODEON UK Turnstile JWT
+        run: |
+          sudo apt-get update && sudo apt-get install -y xvfb
+          python -m patchright install --with-deps chromium || python -m patchright install chromium
 
       - name: Decrypt main.py → /tmp/uk_scraper.py
         env:
@@ -298,7 +303,7 @@ jobs:
           fi
           echo "✓ $count shard file(s)"
 
-      - name: Combine + merge with advance + push to private repo (retry)
+      - name: Combine + merge with advance + ODEON UK + push to private repo (retry)
         env:
           GH_TOKEN:  ${{ secrets.UK_REPO_PAT }}
           GH_REPO:   unknownman2024/uk
@@ -308,12 +313,18 @@ jobs:
           MAX_ATTEMPTS=3
           for attempt in $(seq 1 $MAX_ATTEMPTS); do
             echo "══════════ Attempt $attempt / $MAX_ATTEMPTS — boxoffice ($TARGET_DATE) ══════════"
-            # NO --output ⇒ GH sync ON.
-            # NO --merge-from ⇒ script auto-pulls prior boxoffice + advance for TARGET_DATE.
-            python /tmp/uk_scraper.py \
-              --mode combine \
-              --shards-glob '/tmp/shards/boxoffice-shard-*.json' \
-              --mode-label boxoffice
+            if command -v xvfb-run >/dev/null 2>&1; then
+              xvfb-run -a --server-args="-screen 0 1366x768x24" \
+                python /tmp/uk_scraper.py \
+                  --mode combine \
+                  --shards-glob '/tmp/shards/boxoffice-shard-*.json' \
+                  --mode-label boxoffice
+            else
+              python /tmp/uk_scraper.py \
+                --mode combine \
+                --shards-glob '/tmp/shards/boxoffice-shard-*.json' \
+                --mode-label boxoffice
+            fi
             rc=$?
             case $rc in
               0) echo "✓ Success on attempt $attempt"; exit 0 ;;
