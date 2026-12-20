@@ -1,4 +1,4 @@
-name: Custom Advance (UK)
+name: Custom Advance (Encrypted Push)
 
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       movie_match:
-        description: 'Optional title/slug filter (case-insensitive substring, e.g. king). Empty = all movies.'
+        description: 'Optional movie name/slug filter (case-insensitive substring, e.g. king)'
         required: false
         default: ''
         type: string
@@ -17,7 +17,7 @@ permissions:
   contents: read   # public repo is never written to
 
 concurrency:
-  group: uk-custom-${{ inputs.target_date }}-${{ inputs.movie_match }}
+  group: uk-custom-${{ inputs.target_date }}
   cancel-in-progress: false
 
 jobs:
@@ -40,7 +40,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install requests beautifulsoup4 curl_cffi cryptography
+          pip install requests beautifulsoup4 curl_cffi cryptography urllib3 PySocks
 
       - name: Decrypt main.py → /tmp/uk_scraper.py
         env:
@@ -86,7 +86,7 @@ jobs:
           done
           echo "✗ FlareSolverr failed"; docker logs flaresolverr || true; exit 1
 
-      - name: Validate + discover movies (custom date + optional slug filter)
+      - name: Discover movies
         id: disc
         env:
           TARGET_DATE:      ${{ inputs.target_date }}
@@ -94,22 +94,15 @@ jobs:
           FLARESOLVERR_URL: http://localhost:8191/v1
         run: |
           set -euo pipefail
-
           if ! [[ "$TARGET_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
-            echo "✗ Invalid target_date format (expected YYYY-MM-DD): $TARGET_DATE"
-            exit 1
+            echo "✗ Invalid target date format"; exit 1
           fi
-          python3 -c "from datetime import date; date.fromisoformat('$TARGET_DATE')" \
-            || { echo "✗ Invalid calendar date: $TARGET_DATE"; exit 1; }
-
-          echo "Target date: $TARGET_DATE"
-          echo "Match filter: '${MOVIE_MATCH:-<none>}'"
+          python3 -c "from datetime import date; date.fromisoformat('$TARGET_DATE')"
 
           ARGS=(--mode discover --output /tmp/movies.json)
-          if [ -n "${MOVIE_MATCH:-}" ]; then
+          if [ -n "$MOVIE_MATCH" ]; then
             ARGS+=(--match "$MOVIE_MATCH")
           fi
-
           python /tmp/uk_scraper.py "${ARGS[@]}"
 
           jq -e '.movies | type == "array"' /tmp/movies.json >/dev/null
@@ -126,10 +119,6 @@ jobs:
           echo "▸ Discovered $COUNT movie(s):"
           jq -r '.movies[] | "  - \(.title) (\(.slug))"' /tmp/movies.json
 
-          if [ "$COUNT" -eq 0 ]; then
-            echo "⚠ No movies matched — no shards will run, nothing to push"
-          fi
-
       - name: Upload movies.json
         if: steps.disc.outputs.shard_count != '0'
         uses: actions/upload-artifact@v4
@@ -143,7 +132,7 @@ jobs:
         if: always()
         run: rm -f /tmp/uk_scraper.py
 
-  # ───────────────────────── 2. SHARD MATRIX (PARALLEL) ─────────────────────────
+  # ───────────────────────── 2. SHARD MATRIX ─────────────────────────
   shard:
     needs: discover
     if: needs.discover.outputs.shard_count != '0'
@@ -167,7 +156,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install requests beautifulsoup4 curl_cffi cryptography
+          pip install requests beautifulsoup4 curl_cffi cryptography urllib3 PySocks
 
       - name: Decrypt main.py → /tmp/uk_scraper.py
         env:
@@ -243,7 +232,7 @@ jobs:
         if: always()
         run: rm -rf /tmp/uk_scraper.py /tmp/movies.json /tmp/shards
 
-  # ───────────────────────── 3. COMBINE + PUSH ─────────────────────────
+  # ───────────────────────── 3. COMBINE + ODEON UK + PUSH ─────────────────────────
   combine:
     needs: [discover, shard]
     if: >-
@@ -252,9 +241,10 @@ jobs:
       needs.discover.outputs.shard_count != '0' &&
       (needs.shard.result == 'success' || needs.shard.result == 'skipped')
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     env:
       TARGET_DATE: ${{ needs.discover.outputs.target_date }}
+      MOVIE_MATCH: ${{ inputs.movie_match }}
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 1 }
@@ -266,7 +256,12 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install requests beautifulsoup4 curl_cffi cryptography
+          pip install requests beautifulsoup4 curl_cffi cryptography urllib3 PySocks patchright
+
+      - name: Install Chromium + Xvfb for ODEON UK Turnstile JWT
+        run: |
+          sudo apt-get update && sudo apt-get install -y xvfb
+          python -m patchright install --with-deps chromium || python -m patchright install chromium
 
       - name: Decrypt main.py → /tmp/uk_scraper.py
         env:
@@ -317,23 +312,30 @@ jobs:
           fi
           echo "✓ $count shard file(s)"
 
-      - name: Combine + merge + push to private repo (retry)
+      - name: Combine + filter + ODEON UK + push to private repo (retry)
         env:
           GH_TOKEN:  ${{ secrets.UK_REPO_PAT }}
           GH_REPO:   unknownman2024/uk
           GH_BRANCH: main
         run: |
           set +e
+          ARGS=(
+            --mode combine
+            --shards-glob '/tmp/shards/custom-shard-*.json'
+            --mode-label custom
+          )
+          if [ -n "$MOVIE_MATCH" ]; then
+            ARGS+=(--output-filter-match "$MOVIE_MATCH")
+          fi
           MAX_ATTEMPTS=3
           for attempt in $(seq 1 $MAX_ATTEMPTS); do
-            echo "══════════ Attempt $attempt / $MAX_ATTEMPTS — custom advance ($TARGET_DATE) ══════════"
-            # NO --output ⇒ GH sync ON (pull prior advance + push result).
-            # NO --output-filter-match ⇒ prior-but-unmatched movies preserved in the file.
-            # NO --merge-from ⇒ automatic advance-mode prior merge.
-            python /tmp/uk_scraper.py \
-              --mode combine \
-              --shards-glob '/tmp/shards/custom-shard-*.json' \
-              --mode-label advance
+            echo "══════════ Attempt $attempt / $MAX_ATTEMPTS — custom ($TARGET_DATE) ══════════"
+            if command -v xvfb-run >/dev/null 2>&1; then
+              xvfb-run -a --server-args="-screen 0 1366x768x24" \
+                python /tmp/uk_scraper.py "${ARGS[@]}"
+            else
+              python /tmp/uk_scraper.py "${ARGS[@]}"
+            fi
             rc=$?
             case $rc in
               0) echo "✓ Success on attempt $attempt"; exit 0 ;;
