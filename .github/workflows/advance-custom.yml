@@ -100,12 +100,13 @@ jobs:
         id: plan
         env:
           BYPARR_URL: http://localhost:8191/v1
+          TRACKER_FILE: tracker.json
         run: |
           set -euo pipefail
           export TARGET_DATE="${{ inputs.target_date }}"
           echo "Target date: $TARGET_DATE"
           mkdir -p data
-          ARGS=(--mode discover --mode-label custom --output data/movies.json)
+          ARGS=(--mode discover --mode-label custom --output data/movies.json --tracker-file tracker.json)
           MOVIE_MATCH="${{ inputs.movie_match }}"
           if [ -n "$MOVIE_MATCH" ]; then
             ARGS+=(--match "$MOVIE_MATCH")
@@ -120,7 +121,10 @@ jobs:
           import json, os
           from pathlib import Path
           data = json.loads(Path("data/movies.json").read_text(encoding="utf-8"))
-          count = len(data.get("movies") or [])
+          toggles = data.get("chain_toggles") or {}
+          if toggles:
+              print("Chain toggles:", ", ".join(f"{k}={v}" for k, v in toggles.items()))
+          count = int(data.get("shard_count", len(data.get("movies") or [])))
           indices = list(range(count))
           print(f"Planned {count} parallel shard(s): {indices}")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
@@ -223,12 +227,13 @@ jobs:
       - name: "Enrich 1 movie per shard (Cineworld + Showcase + Vue via Byparr)"
         env:
           BYPARR_URL: http://localhost:8191/v1
+          TRACKER_FILE: tracker.json
         run: |
           set +e
           export TARGET_DATE="${{ inputs.target_date }}"
           echo "Target date: $TARGET_DATE · shard ${{ matrix.shard }}/${{ needs.discover.outputs.shard_count }}"
           mkdir -p shards
-          ARGS=(--mode shard --mode-label custom --shard "${{ matrix.shard }}" --total-shards "${{ needs.discover.outputs.shard_count }}" --movies-file data/movies.json --shard-output "shards/shard-${{ matrix.shard }}.json")
+          ARGS=(--mode shard --mode-label custom --shard "${{ matrix.shard }}" --total-shards "${{ needs.discover.outputs.shard_count }}" --movies-file data/movies.json --shard-output "shards/shard-${{ matrix.shard }}.json" --tracker-file tracker.json)
           MAX_ATTEMPTS=2
           for attempt in $(seq 1 $MAX_ATTEMPTS); do
             echo "══════════ Shard ${{ matrix.shard }} · Attempt $attempt / $MAX_ATTEMPTS ══════════"
@@ -353,6 +358,7 @@ jobs:
           GH_REPO: unknownman2024/uk
           GH_BRANCH: main
           BYPARR_URL: http://localhost:8191/v1
+          TRACKER_FILE: tracker.json
           ODEON_UK_OCAPI_TOKEN: ${{ secrets.ODEON_UK_OCAPI_TOKEN }}
         run: |
           set +e
@@ -360,7 +366,7 @@ jobs:
           echo "Target date: $TARGET_DATE"
           mkdir -p data/advance shards
           ls -la shards/ || true
-          ARGS=(--mode combine --mode-label custom --shards-glob "shards/shard-*.json")
+          ARGS=(--mode combine --mode-label custom --shards-glob "shards/shard-*.json" --tracker-file tracker.json)
           MOVIE_MATCH="${{ inputs.movie_match }}"
           if [ -n "$MOVIE_MATCH" ]; then
             ARGS+=(--output-filter-match "$MOVIE_MATCH")
