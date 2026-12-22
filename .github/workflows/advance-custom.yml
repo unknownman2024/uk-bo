@@ -40,7 +40,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install requests beautifulsoup4 curl_cffi cryptography urllib3 PySocks
+          pip install requests beautifulsoup4 curl_cffi cryptography urllib3 PySocks patchright
 
       - name: Decrypt main.py → /tmp/uk_scraper.py
         env:
@@ -74,24 +74,16 @@ jobs:
           print(f"✓ Decrypted to {dst} ({dst.stat().st_size} bytes)")
           PY
 
-      - name: Start FlareSolverr
+      - name: Install Chromium + Xvfb for Patchright CF bypass
         run: |
-          docker run -d --name flaresolverr -p 8191:8191 \
-            -e LOG_LEVEL=info \
-            ghcr.io/flaresolverr/flaresolverr:latest
-          for i in $(seq 1 60); do
-            curl -sf http://localhost:8191/ >/dev/null 2>&1 && \
-              { echo "✓ FlareSolverr ready"; exit 0; }
-            sleep 1
-          done
-          echo "✗ FlareSolverr failed"; docker logs flaresolverr || true; exit 1
+          sudo apt-get update && sudo apt-get install -y xvfb
+          python -m patchright install --with-deps chromium || python -m patchright install chromium
 
       - name: Discover movies
         id: disc
         env:
           TARGET_DATE:      ${{ inputs.target_date }}
           MOVIE_MATCH:      ${{ inputs.movie_match }}
-          FLARESOLVERR_URL: http://localhost:8191/v1
         run: |
           set -euo pipefail
           if ! [[ "$TARGET_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
@@ -103,7 +95,12 @@ jobs:
           if [ -n "$MOVIE_MATCH" ]; then
             ARGS+=(--match "$MOVIE_MATCH")
           fi
-          python /tmp/uk_scraper.py "${ARGS[@]}"
+          if command -v xvfb-run >/dev/null 2>&1; then
+            xvfb-run -a --server-args="-screen 0 1366x768x24" \
+              python /tmp/uk_scraper.py "${ARGS[@]}"
+          else
+            python /tmp/uk_scraper.py "${ARGS[@]}"
+          fi
 
           jq -e '.movies | type == "array"' /tmp/movies.json >/dev/null
           ACTUAL_DATE=$(jq -er '.target_date' /tmp/movies.json)
@@ -156,7 +153,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install requests beautifulsoup4 curl_cffi cryptography urllib3 PySocks
+          pip install requests beautifulsoup4 curl_cffi cryptography urllib3 PySocks patchright
 
       - name: Decrypt main.py → /tmp/uk_scraper.py
         env:
@@ -196,29 +193,30 @@ jobs:
           name: movies-json
           path: /tmp/
 
-      - name: Start FlareSolverr
+      - name: Install Chromium + Xvfb for Patchright CF bypass
         run: |
-          docker run -d --name flaresolverr -p 8191:8191 \
-            -e LOG_LEVEL=info \
-            ghcr.io/flaresolverr/flaresolverr:latest
-          for i in $(seq 1 60); do
-            curl -sf http://localhost:8191/ >/dev/null 2>&1 && \
-              { echo "✓ FlareSolverr ready"; exit 0; }
-            sleep 1
-          done
-          echo "✗ FlareSolverr failed"; docker logs flaresolverr || true; exit 1
+          sudo apt-get update && sudo apt-get install -y xvfb
+          python -m patchright install --with-deps chromium || python -m patchright install chromium
 
       - name: Run shard ${{ matrix.shard }}/${{ needs.discover.outputs.shard_count }}
-        env:
-          FLARESOLVERR_URL: http://localhost:8191/v1
         run: |
           mkdir -p /tmp/shards
-          python /tmp/uk_scraper.py \
+          if command -v xvfb-run >/dev/null 2>&1; then
+            xvfb-run -a --server-args="-screen 0 1366x768x24" \
+              python /tmp/uk_scraper.py \
+              --mode shard \
+              --shard "${{ matrix.shard }}" \
+              --total-shards "$SHARD_COUNT" \
+              --movies-file /tmp/movies.json \
+              --shard-output "/tmp/shards/custom-shard-${TARGET_DATE}-${{ matrix.shard }}.json"
+          else
+            python /tmp/uk_scraper.py \
             --mode shard \
             --shard "${{ matrix.shard }}" \
             --total-shards "$SHARD_COUNT" \
             --movies-file /tmp/movies.json \
             --shard-output "/tmp/shards/custom-shard-${TARGET_DATE}-${{ matrix.shard }}.json"
+          fi
 
       - name: Upload shard artifact
         uses: actions/upload-artifact@v4
