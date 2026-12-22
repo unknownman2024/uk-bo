@@ -1,36 +1,35 @@
-name: Advance (UK tomorrow · Encrypted Push)
+name: "Advance (UK tomorrow) (Private Repo Push + Encrypted)"
 
 on:
   workflow_dispatch:
-
   schedule:
     - cron: '0 6 * * *'
-
   push:
-    branches: [main]
+    branches:
+      - main
     paths:
       - 'main.py'
-      - '.github/workflows/uk-advance.yml'
+      - 'requirements.txt'
+      - '.github/workflows/advance.push_encrypt.yml'
 
 permissions:
   contents: read   # public repo is never written to
 
 concurrency:
-  group: uk-advance
+  group: uk-advance-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  # ───────────────────────── 1. DISCOVER ─────────────────────────
   discover:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     outputs:
-      target_date:   ${{ steps.disc.outputs.target_date }}
-      shard_indices: ${{ steps.disc.outputs.shard_indices }}
-      shard_count:   ${{ steps.disc.outputs.shard_count }}
+      shard_indices: ${{ steps.plan.outputs.shard_indices }}
+      shard_count: ${{ steps.plan.outputs.shard_count }}
     steps:
       - uses: actions/checkout@v4
-        with: { fetch-depth: 1 }
+        with:
+          fetch-depth: 1
 
       - uses: actions/setup-python@v5
         with:
@@ -39,233 +38,27 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install requests beautifulsoup4 curl_cffi cryptography urllib3 PySocks patchright
+          pip install requests beautifulsoup4 curl_cffi urllib3 PySocks patchright cryptography
 
-      - name: Decrypt main.py → /tmp/uk_scraper.py
-        env:
-          CODE_ENCRYPTION_PASSWORD: ${{ secrets.CODE_ENCRYPTION_PASSWORD }}
+      - name: Start Byparr (Camoufox CF bypass)
         run: |
-          python - <<'PY'
-          import os, sys
-          from pathlib import Path
-          from cryptography.hazmat.primitives import hashes
-          from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
-          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-          MAGIC, SALT_LEN, NONCE_LEN, ITER = b"PYENC1", 16, 12, 600_000
-          src, dst = Path("main.py"), Path("/tmp/uk_scraper.py")
-          if not src.exists(): sys.exit("✗ main.py not found")
-          data = src.read_bytes()
-          if not data.startswith(MAGIC): sys.exit("✗ main.py missing PYENC1 magic")
-
-          body = data[len(MAGIC):]
-          salt, nonce, ct = body[:SALT_LEN], body[SALT_LEN:SALT_LEN+NONCE_LEN], body[SALT_LEN+NONCE_LEN:]
-
-          pw = os.environ.get("CODE_ENCRYPTION_PASSWORD", "")
-          if len(pw) < 1: sys.exit("✗ CODE_ENCRYPTION_PASSWORD empty")
-
-          key = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32,
-                           salt=salt, iterations=ITER).derive(pw.encode())
-          try:
-              dst.write_bytes(AESGCM(key).decrypt(nonce, ct, None))
-          except Exception as exc:
-              sys.exit(f"✗ Decrypt failed: {exc}")
-          print(f"✓ Decrypted to {dst} ({dst.stat().st_size} bytes)")
-          PY
-
-      - name: Install Chromium + Xvfb for Patchright CF bypass
-        run: |
-          sudo apt-get update && sudo apt-get install -y xvfb
-          python -m patchright install --with-deps chromium || python -m patchright install chromium
-
-      - name: Discover movies (UK tomorrow)
-        id: disc
-        env:
-          TARGET_DATE:      ''
-        run: |
-          set -euo pipefail
-          export TARGET_DATE=$(TZ='Europe/London' date -d '+1 day' +%Y-%m-%d)
-          echo "Target date: $TARGET_DATE"
-
-          if command -v xvfb-run >/dev/null 2>&1; then
-            xvfb-run -a --server-args="-screen 0 1366x768x24" \
-              python /tmp/uk_scraper.py --mode discover --output /tmp/movies.json
-          else
-            python /tmp/uk_scraper.py --mode discover --output /tmp/movies.json
-          fi
-
-          jq -e '.movies | type == "array"' /tmp/movies.json >/dev/null
-          ACTUAL_DATE=$(jq -er '.target_date' /tmp/movies.json)
-          if [ "$ACTUAL_DATE" != "$TARGET_DATE" ]; then
-            echo "✗ Date mismatch: expected $TARGET_DATE, got $ACTUAL_DATE"; exit 1
-          fi
-
-          COUNT=$(jq -er '.movies | length' /tmp/movies.json)
-          echo "target_date=$ACTUAL_DATE"    >> "$GITHUB_OUTPUT"
-          echo "shard_count=$COUNT"          >> "$GITHUB_OUTPUT"
-          python3 -c "import json; print('shard_indices=' + json.dumps(list(range($COUNT))))" >> "$GITHUB_OUTPUT"
-
-          echo "▸ Discovered $COUNT movie(s):"
-          jq -r '.movies[] | "  - \(.title) (\(.slug))"' /tmp/movies.json
-
-      - name: Upload movies.json
-        if: steps.disc.outputs.shard_count != '0'
-        uses: actions/upload-artifact@v4
-        with:
-          name: movies-json
-          path: /tmp/movies.json
-          retention-days: 1
-          if-no-files-found: error
-
-      - name: Wipe decrypted source
-        if: always()
-        run: rm -f /tmp/uk_scraper.py
-
-  # ───────────────────────── 2. SHARD MATRIX ─────────────────────────
-  shard:
-    needs: discover
-    if: needs.discover.outputs.shard_count != '0'
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ${{ fromJson(needs.discover.outputs.shard_indices) }}
-    env:
-      TARGET_DATE: ${{ needs.discover.outputs.target_date }}
-      SHARD_COUNT: ${{ needs.discover.outputs.shard_count }}
-    steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 1 }
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install requests beautifulsoup4 curl_cffi cryptography urllib3 PySocks patchright
-
-      - name: Decrypt main.py → /tmp/uk_scraper.py
-        env:
-          CODE_ENCRYPTION_PASSWORD: ${{ secrets.CODE_ENCRYPTION_PASSWORD }}
-        run: |
-          python - <<'PY'
-          import os, sys
-          from pathlib import Path
-          from cryptography.hazmat.primitives import hashes
-          from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
-          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-          MAGIC, SALT_LEN, NONCE_LEN, ITER = b"PYENC1", 16, 12, 600_000
-          src, dst = Path("main.py"), Path("/tmp/uk_scraper.py")
-          if not src.exists(): sys.exit("✗ main.py not found")
-          data = src.read_bytes()
-          if not data.startswith(MAGIC): sys.exit("✗ main.py missing PYENC1 magic")
-
-          body = data[len(MAGIC):]
-          salt, nonce, ct = body[:SALT_LEN], body[SALT_LEN:SALT_LEN+NONCE_LEN], body[SALT_LEN+NONCE_LEN:]
-
-          pw = os.environ.get("CODE_ENCRYPTION_PASSWORD", "")
-          if len(pw) < 1: sys.exit("✗ CODE_ENCRYPTION_PASSWORD empty")
-
-          key = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32,
-                           salt=salt, iterations=ITER).derive(pw.encode())
-          try:
-              dst.write_bytes(AESGCM(key).decrypt(nonce, ct, None))
-          except Exception as exc:
-              sys.exit(f"✗ Decrypt failed: {exc}")
-          print(f"✓ Decrypted to {dst} ({dst.stat().st_size} bytes)")
-          PY
-
-      - name: Download movies.json
-        uses: actions/download-artifact@v4
-        with:
-          name: movies-json
-          path: /tmp/
-
-      - name: Install Chromium + Xvfb for Patchright CF bypass
-        run: |
-          sudo apt-get update && sudo apt-get install -y xvfb
-          python -m patchright install --with-deps chromium || python -m patchright install chromium
-
-      - name: Run shard ${{ matrix.shard }}/${{ needs.discover.outputs.shard_count }}
-        run: |
-          mkdir -p /tmp/shards
-          if command -v xvfb-run >/dev/null 2>&1; then
-            xvfb-run -a --server-args="-screen 0 1366x768x24" \
-              python /tmp/uk_scraper.py \
-              --mode shard \
-              --shard "${{ matrix.shard }}" \
-              --total-shards "$SHARD_COUNT" \
-              --movies-file /tmp/movies.json \
-              --shard-output "/tmp/shards/advance-shard-${TARGET_DATE}-${{ matrix.shard }}.json"
-          else
-            python /tmp/uk_scraper.py \
-            --mode shard \
-            --shard "${{ matrix.shard }}" \
-            --total-shards "$SHARD_COUNT" \
-            --movies-file /tmp/movies.json \
-            --shard-output "/tmp/shards/advance-shard-${TARGET_DATE}-${{ matrix.shard }}.json"
-          fi
-
-      - name: Upload shard artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: shard-${{ matrix.shard }}
-          path: /tmp/shards/advance-shard-${{ env.TARGET_DATE }}-${{ matrix.shard }}.json
-          retention-days: 1
-          if-no-files-found: error
-
-      - name: Wipe decrypted source + inputs
-        if: always()
-        run: rm -rf /tmp/uk_scraper.py /tmp/movies.json /tmp/shards
-
-  # ───────────────────────── 3. COMBINE + ODEON UK + PUSH ─────────────────────────
-  combine:
-    needs: [discover, shard]
-    if: >-
-      always() &&
-      needs.discover.result == 'success' &&
-      needs.discover.outputs.shard_count != '0' &&
-      (needs.shard.result == 'success' || needs.shard.result == 'skipped')
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
-    env:
-      TARGET_DATE: ${{ needs.discover.outputs.target_date }}
-    steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 1 }
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install requests beautifulsoup4 curl_cffi cryptography urllib3 PySocks patchright
-
-      - name: Start FlareSolverr for ODEON UK Turnstile JWT
-        run: |
-          if docker run -d --name flaresolverr -p 8191:8191 \
-            -e LOG_LEVEL=info \
-            ghcr.io/flaresolverr/flaresolverr:latest; then
-            for i in $(seq 1 60); do
-              if curl -sf http://localhost:8191/ >/dev/null 2>&1 || curl -sf http://localhost:8191/health >/dev/null 2>&1; then
-                echo "✓ FlareSolverr ready for ODEON UK"
+          if docker run -d --name byparr --shm-size=1g -p 8191:8191 \
+            -e LOG_LEVEL=INFO \
+            ghcr.io/thephaseless/byparr:latest; then
+            for i in $(seq 1 90); do
+              if curl -sf http://localhost:8191/ >/dev/null 2>&1 || curl -sf http://localhost:8191/docs >/dev/null 2>&1; then
+                echo "✓ Byparr ready"
                 exit 0
               fi
               sleep 1
             done
-            echo "⚠ FlareSolverr did not become ready in time (will fall back to Patchright)"
-            docker logs flaresolverr || true
+            echo "⚠ Byparr did not become ready in time (will fall back to Patchright)"
+            docker logs byparr || true
           else
-            echo "⚠ FlareSolverr container failed to start (will fall back to Patchright)"
+            echo "⚠ Byparr container failed to start (will fall back to Patchright)"
           fi
 
-      - name: Install Chromium + Xvfb for ODEON UK Turnstile JWT
+      - name: Install Chromium + Xvfb (Patchright fallback + ODEON Turnstile JWT)
         run: |
           sudo apt-get update && sudo apt-get install -y xvfb
           python -m patchright install --with-deps chromium || python -m patchright install chromium
@@ -302,46 +95,275 @@ jobs:
           print(f"✓ Decrypted to {dst} ({dst.stat().st_size} bytes)")
           PY
 
-      - name: Download shard artifacts
+      - name: "Discover Indian movies (Byparr Flicks) + CinemaGuide UK showtimes match"
+        id: plan
+        env:
+          BYPARR_URL: http://localhost:8191/v1
+        run: |
+          set -euo pipefail
+          export TARGET_DATE=$(TZ='Europe/London' date -d '+1 day' +%Y-%m-%d)
+          echo "Target date: $TARGET_DATE"
+          mkdir -p data
+          ARGS=(--mode discover --mode-label advance --output data/movies.json)
+          if command -v xvfb-run >/dev/null 2>&1; then
+            xvfb-run -a --server-args="-screen 0 1366x768x24" \
+              python /tmp/uk_scraper.py "${ARGS[@]}"
+          else
+            python /tmp/uk_scraper.py "${ARGS[@]}"
+          fi
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          data = json.loads(Path("data/movies.json").read_text(encoding="utf-8"))
+          count = len(data.get("movies") or [])
+          indices = list(range(count))
+          print(f"Planned {count} parallel shard(s): {indices}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"shard_count={count}\n")
+              fh.write(f"shard_indices={json.dumps(indices)}\n")
+          PY
+
+      - name: Upload discovered movie list
+        uses: actions/upload-artifact@v4
+        with:
+          name: movies-list
+          path: data/movies.json
+          retention-days: 1
+
+  shard:
+    needs: discover
+    if: ${{ needs.discover.outputs.shard_count != '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        shard: ${{ fromJson(needs.discover.outputs.shard_indices) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests beautifulsoup4 curl_cffi urllib3 PySocks patchright cryptography
+
+      - name: Download discovered movie list
+        uses: actions/download-artifact@v4
+        with:
+          name: movies-list
+          path: data
+
+      - name: Start Byparr (Camoufox CF bypass)
+        run: |
+          if docker run -d --name byparr --shm-size=1g -p 8191:8191 \
+            -e LOG_LEVEL=INFO \
+            ghcr.io/thephaseless/byparr:latest; then
+            for i in $(seq 1 90); do
+              if curl -sf http://localhost:8191/ >/dev/null 2>&1 || curl -sf http://localhost:8191/docs >/dev/null 2>&1; then
+                echo "✓ Byparr ready"
+                exit 0
+              fi
+              sleep 1
+            done
+            echo "⚠ Byparr did not become ready in time (will fall back to Patchright)"
+            docker logs byparr || true
+          else
+            echo "⚠ Byparr container failed to start (will fall back to Patchright)"
+          fi
+
+      - name: Install Chromium + Xvfb (Patchright fallback + ODEON Turnstile JWT)
+        run: |
+          sudo apt-get update && sudo apt-get install -y xvfb
+          python -m patchright install --with-deps chromium || python -m patchright install chromium
+
+      - name: Decrypt main.py → /tmp/uk_scraper.py
+        env:
+          CODE_ENCRYPTION_PASSWORD: ${{ secrets.CODE_ENCRYPTION_PASSWORD }}
+        run: |
+          python - <<'PY'
+          import os, sys
+          from pathlib import Path
+          from cryptography.hazmat.primitives import hashes
+          from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+          MAGIC, SALT_LEN, NONCE_LEN, ITER = b"PYENC1", 16, 12, 600_000
+          src, dst = Path("main.py"), Path("/tmp/uk_scraper.py")
+          if not src.exists(): sys.exit("✗ main.py not found")
+          data = src.read_bytes()
+          if not data.startswith(MAGIC): sys.exit("✗ main.py missing PYENC1 magic")
+
+          body = data[len(MAGIC):]
+          salt, nonce, ct = body[:SALT_LEN], body[SALT_LEN:SALT_LEN+NONCE_LEN], body[SALT_LEN+NONCE_LEN:]
+
+          pw = os.environ.get("CODE_ENCRYPTION_PASSWORD", "")
+          if len(pw) < 1: sys.exit("✗ CODE_ENCRYPTION_PASSWORD empty")
+
+          key = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32,
+                           salt=salt, iterations=ITER).derive(pw.encode())
+          try:
+              dst.write_bytes(AESGCM(key).decrypt(nonce, ct, None))
+          except Exception as exc:
+              sys.exit(f"✗ Decrypt failed: {exc}")
+          print(f"✓ Decrypted to {dst} ({dst.stat().st_size} bytes)")
+          PY
+
+      - name: "Enrich 1 movie per shard (Cineworld + Showcase + Vue via Byparr)"
+        env:
+          BYPARR_URL: http://localhost:8191/v1
+        run: |
+          set +e
+          export TARGET_DATE=$(TZ='Europe/London' date -d '+1 day' +%Y-%m-%d)
+          echo "Target date: $TARGET_DATE · shard ${{ matrix.shard }}/${{ needs.discover.outputs.shard_count }}"
+          mkdir -p shards
+          ARGS=(--mode shard --mode-label advance --shard "${{ matrix.shard }}" --total-shards "${{ needs.discover.outputs.shard_count }}" --movies-file data/movies.json --shard-output "shards/shard-${{ matrix.shard }}.json")
+          MAX_ATTEMPTS=2
+          for attempt in $(seq 1 $MAX_ATTEMPTS); do
+            echo "══════════ Shard ${{ matrix.shard }} · Attempt $attempt / $MAX_ATTEMPTS ══════════"
+            if command -v xvfb-run >/dev/null 2>&1; then
+              xvfb-run -a --server-args="-screen 0 1366x768x24" \
+                python /tmp/uk_scraper.py "${ARGS[@]}"
+            else
+              python /tmp/uk_scraper.py "${ARGS[@]}"
+            fi
+            rc=$?
+            if [ $rc -eq 0 ]; then
+              exit 0
+            fi
+            if [ $attempt -lt $MAX_ATTEMPTS ]; then
+              echo "⚠ Shard exit code $rc — retrying in 15s"
+              sleep 15
+            else
+              echo "✗ Shard failed after $MAX_ATTEMPTS attempts (rc=$rc)"
+              exit $rc
+            fi
+          done
+
+      - name: Upload shard output
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.shard }}
+          path: shards/shard-${{ matrix.shard }}.json
+          retention-days: 1
+
+  combine:
+    needs: [discover, shard]
+    if: ${{ always() && needs.discover.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests beautifulsoup4 curl_cffi urllib3 PySocks patchright cryptography
+
+      - name: Download discovered movie list
+        uses: actions/download-artifact@v4
+        with:
+          name: movies-list
+          path: data
+        continue-on-error: true
+
+      - name: Download shard outputs
         uses: actions/download-artifact@v4
         with:
           pattern: shard-*
+          path: shards
           merge-multiple: true
-          path: /tmp/shards/
+        continue-on-error: true
 
-      - name: List shards
+      - name: Start Byparr (Camoufox CF bypass)
         run: |
-          echo "▸ Shard files:"
-          ls -lh /tmp/shards/ || true
-          count=$(ls -1 /tmp/shards/advance-shard-*.json 2>/dev/null | wc -l)
-          if [ "$count" -eq 0 ]; then
-            echo "✗ No shard files found"; exit 1
+          if docker run -d --name byparr --shm-size=1g -p 8191:8191 \
+            -e LOG_LEVEL=INFO \
+            ghcr.io/thephaseless/byparr:latest; then
+            for i in $(seq 1 90); do
+              if curl -sf http://localhost:8191/ >/dev/null 2>&1 || curl -sf http://localhost:8191/docs >/dev/null 2>&1; then
+                echo "✓ Byparr ready"
+                exit 0
+              fi
+              sleep 1
+            done
+            echo "⚠ Byparr did not become ready in time (will fall back to Patchright)"
+            docker logs byparr || true
+          else
+            echo "⚠ Byparr container failed to start (will fall back to Patchright)"
           fi
-          echo "✓ $count shard file(s)"
 
-      - name: Combine (7 UK chains + jwttoken.json sync) + push to private repo (retry)
+      - name: Install Chromium + Xvfb (Patchright fallback + ODEON Turnstile JWT)
+        run: |
+          sudo apt-get update && sudo apt-get install -y xvfb
+          python -m patchright install --with-deps chromium || python -m patchright install chromium
+
+      - name: Decrypt main.py → /tmp/uk_scraper.py
         env:
-          GH_TOKEN:  ${{ secrets.UK_REPO_PAT }}
-          GH_REPO:   unknownman2024/uk
+          CODE_ENCRYPTION_PASSWORD: ${{ secrets.CODE_ENCRYPTION_PASSWORD }}
+        run: |
+          python - <<'PY'
+          import os, sys
+          from pathlib import Path
+          from cryptography.hazmat.primitives import hashes
+          from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+          MAGIC, SALT_LEN, NONCE_LEN, ITER = b"PYENC1", 16, 12, 600_000
+          src, dst = Path("main.py"), Path("/tmp/uk_scraper.py")
+          if not src.exists(): sys.exit("✗ main.py not found")
+          data = src.read_bytes()
+          if not data.startswith(MAGIC): sys.exit("✗ main.py missing PYENC1 magic")
+
+          body = data[len(MAGIC):]
+          salt, nonce, ct = body[:SALT_LEN], body[SALT_LEN:SALT_LEN+NONCE_LEN], body[SALT_LEN+NONCE_LEN:]
+
+          pw = os.environ.get("CODE_ENCRYPTION_PASSWORD", "")
+          if len(pw) < 1: sys.exit("✗ CODE_ENCRYPTION_PASSWORD empty")
+
+          key = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32,
+                           salt=salt, iterations=ITER).derive(pw.encode())
+          try:
+              dst.write_bytes(AESGCM(key).decrypt(nonce, ct, None))
+          except Exception as exc:
+              sys.exit(f"✗ Decrypt failed: {exc}")
+          print(f"✓ Decrypted to {dst} ({dst.stat().st_size} bytes)")
+          PY
+
+      - name: "Combine shards + The Light/Reel/Omniplex + ODEON UK last"
+        env:
+          GH_TOKEN: ${{ secrets.UK_REPO_PAT }}
+          GH_REPO: unknownman2024/uk
           GH_BRANCH: main
-          FLARESOLVERR_URL: http://localhost:8191/v1
+          BYPARR_URL: http://localhost:8191/v1
           ODEON_UK_OCAPI_TOKEN: ${{ secrets.ODEON_UK_OCAPI_TOKEN }}
         run: |
           set +e
+          export TARGET_DATE=$(TZ='Europe/London' date -d '+1 day' +%Y-%m-%d)
+          echo "Target date: $TARGET_DATE"
+          mkdir -p data/advance shards
+          ls -la shards/ || true
+          ARGS=(--mode combine --mode-label advance --shards-glob "shards/shard-*.json")
           MAX_ATTEMPTS=3
           for attempt in $(seq 1 $MAX_ATTEMPTS); do
-            echo "══════════ Attempt $attempt / $MAX_ATTEMPTS — advance ($TARGET_DATE) ══════════"
+            echo "══════════ Combine · Attempt $attempt / $MAX_ATTEMPTS — advance ($TARGET_DATE) ══════════"
             if command -v xvfb-run >/dev/null 2>&1; then
               xvfb-run -a --server-args="-screen 0 1366x768x24" \
-                python /tmp/uk_scraper.py \
-                  --mode combine \
-                  --shards-glob '/tmp/shards/advance-shard-*.json' \
-                  --mode-label advance
+                python /tmp/uk_scraper.py "${ARGS[@]}"
             else
-              python /tmp/uk_scraper.py \
-                --mode combine \
-                --shards-glob '/tmp/shards/advance-shard-*.json' \
-                --mode-label advance
+              python /tmp/uk_scraper.py "${ARGS[@]}"
             fi
             rc=$?
             case $rc in
@@ -355,12 +377,16 @@ jobs:
                   sleep $wait
                 else
                   echo "✗ Push failed after $MAX_ATTEMPTS attempts"; exit 2
-                fi ;;
-              *) echo "⚠ Unexpected rc=$rc — retry in 15s"; sleep 15 ;;
+                fi
+                ;;
+              *)
+                if [ $attempt -lt $MAX_ATTEMPTS ]; then
+                  wait=$((attempt * 20))
+                  echo "⚠ Exit code $rc — retry in ${wait}s"
+                  sleep $wait
+                else
+                  echo "✗ Failed after $MAX_ATTEMPTS attempts (rc=$rc)"; exit $rc
+                fi
+                ;;
             esac
           done
-          exit 2
-
-      - name: Wipe decrypted source + shards
-        if: always()
-        run: rm -rf /tmp/uk_scraper.py /tmp/shards
